@@ -1,421 +1,228 @@
+/**
+ * ============================================================================
+ * Práctica: Digitalización de señales análogas periódicas
+ * Reconstrucción de la señal: DAC + PWM con filtro pasa-bajos
+ * ============================================================================
+ *
+ * Requisitos que cubre este código:
+ *  - Interrupción periódica por timer cada 2 ms (500 Hz), sincronizada con:
+ *      a) la captura del ADC (12 bits, GPIO34)
+ *      b) la reconstrucción por DAC (GPIO25), de forma concurrente
+ *      c) la reconstrucción por PWM (GPIO18) a 5 kHz (>=10x Fs), con el
+ *         ciclo útil ajustado entre 1% y 99% según el valor del ADC.
+ *         Requiere un filtro pasa-bajos activo externo en GPIO18 para
+ *         recuperar la señal análoga a partir del PWM.
+ *
+ * Librerías modernas usadas (ESP-IDF v5.x):
+ *  - driver/gptimer.h       -> Timer de propósito general (hardware)
+ *  - esp_adc/adc_oneshot.h  -> ADC moderno (reemplaza a adc1_get_raw)
+ *  - esp_adc/adc_cali.h     -> Calibración de fábrica (line fitting, la única
+ *                              soportada en el ESP32 original)
+ *  - driver/dac_oneshot.h   -> DAC moderno (reemplaza a dac_output_voltage)
+ *  - driver/ledc.h          -> Módulo PWM (LEDC) del ESP32
+ *
+ * Notas de hardware:
+ *  - GPIO34 (ADC1_CH6) -> entrada análoga (generador de ondas / potenciómetro)
+ *  - GPIO25 (DAC_CHAN_0) -> salida DAC de 8 bits, reconstrucción método 1
+ *  - GPIO18 (LEDC PWM) -> salida PWM a 5 kHz, reconstrucción método 2.
+ *    Requiere un filtro pasa-bajos activo externo antes del osciloscopio.
+ * ============================================================================
+ */
+
 #include <stdio.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "driver/gpio.h"
+#include "freertos/semphr.h"
+#include "driver/gptimer.h"
+#include "driver/dac_oneshot.h"
+#include "driver/ledc.h"
+#include "esp_adc/adc_oneshot.h"
+#include "esp_adc/adc_cali.h"
+#include "esp_adc/adc_cali_scheme.h"
 #include "esp_log.h"
+#include "esp_err.h"
 
-static const char *TAG = "FESTO_SEQ";
+static const char *TAG = "reconstruccion";
 
-#define RELAY_ON 1
-#define RELAY_OFF 0
+#define ADC_UNIT_USED           ADC_UNIT_1
+#define ADC_CHANNEL_USED        ADC_CHANNEL_6   // GPIO34 en ADC1
+#define ADC_ATTEN_USED          ADC_ATTEN_DB_12 // ~0 - 3.3V
+#define ADC_BITWIDTH_USED       ADC_BITWIDTH_12 // 12 bits
 
-/* ============================================================
- *  DEFINICIÓN DE PINES — 4 salidas, 5 sensores, 2 botones
- * ============================================================ */
+#define SAMPLE_PERIOD_US        2000            // 2 ms  -> 500 muestras/seg
+#define TIMER_RESOLUTION_HZ     1000000         // 1 MHz -> 1 tick = 1 us
+#define DAC_CHANNEL_USED         DAC_CHAN_1 // GPIO26
 
-// Salidas
-#define PIN_A_PLUS GPIO_NUM_18  // 3/2 monoestable — cilindro A
-#define PIN_AB GPIO_NUM_19      // biestable B+ (exclusivo de B)
-#define PIN_B_MINUS GPIO_NUM_23 // biestable B-
-#define PIN_V_PLUS GPIO_NUM_21  // 3/2 monoestable — ventosa
+#define PWM_OUTPUT_GPIO         GPIO_NUM_18     // Salida PWM 
+#define PWM_FREQ_HZ             5000           
+#define PWM_DUTY_RESOLUTION     LEDC_TIMER_10_BIT // 1024 
+#define PWM_DUTY_MIN_PERCENT    1.0f          
+#define PWM_DUTY_MAX_PERCENT    99.0f           
 
-// Entradas — Sensores
-#define PIN_A0 GPIO_NUM_4
-#define PIN_A1 GPIO_NUM_5
-#define PIN_B0 GPIO_NUM_13
-#define PIN_B1 GPIO_NUM_14
-#define PIN_V1 GPIO_NUM_26 // único sensor ventosa (HIGH=activa, LOW=desactiva)
+/* ---------------------- Variables globales -------------------------------- */
+static adc_oneshot_unit_handle_t adc_handle = NULL;
+static adc_cali_handle_t adc_cali_handle = NULL;
+static bool adc_calibrated = false;
+static dac_oneshot_handle_t dac_handle = NULL;
 
-// Entradas — Botonera
-#define PIN_START GPIO_NUM_2
-#define PIN_STOP GPIO_NUM_15
 
-/* ============================================================
- *  PARÁMETROS
- * ============================================================ */
-#define TIEMPO_T1_MS 3000
-#define TIMEOUT_SENSOR_MS 5000
-#define DEBOUNCE_MS 10
-#define PULSO_VALVULA_MS 900
-#define PAUSA_ENTRE_BOBINAS 20
+static SemaphoreHandle_t sample_ready_sem = NULL;
 
-/* ============================================================
- *  ESTADOS
- * ============================================================ */
-typedef enum
+static bool IRAM_ATTR timer_alarm_isr_callback(gptimer_handle_t timer,
+                                                const gptimer_alarm_event_data_t *edata,
+                                                void *user_ctx)
 {
-    ESTADO_ESPERA_START = 0,
-    ESTADO_A_PLUS,
-    ESTADO_ESPERA_A1,
-    ESTADO_AB,
-    ESTADO_ESPERA_AB,
-    ESTADO_V_PLUS,
-    ESTADO_ESPERA_V1,
-    ESTADO_TIMER_T1,
-    ESTADO_B_MINUS,
-    ESTADO_ESPERA_B0,
-    ESTADO_V_MINUS,
-    ESTADO_ESPERA_V0,
-    ESTADO_FIN_CICLO,
-    ESTADO_ERROR
-} estado_t;
-
-static volatile bool stop_solicitado = false;
-
-/* ============================================================
- *  INICIALIZACIÓN GPIO
- * ============================================================ */
-static void gpio_init_pines(void)
-{
-    // Salidas — 4 relés
-    gpio_config_t out_conf = {
-        .pin_bit_mask = (1ULL << PIN_A_PLUS) |
-                        (1ULL << PIN_AB) |
-                        (1ULL << PIN_B_MINUS) |
-                        (1ULL << PIN_V_PLUS),
-        .mode = GPIO_MODE_OUTPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE};
-    gpio_config(&out_conf);
-
-    // Entradas — Sensores (activo HIGH, pull-down)
-    gpio_config_t in_sens = {
-        .pin_bit_mask = (1ULL << PIN_A0) |
-                        (1ULL << PIN_A1) |
-                        (1ULL << PIN_B0) |
-                        (1ULL << PIN_B1) |
-                        (1ULL << PIN_V1),
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_ENABLE,
-        .intr_type = GPIO_INTR_DISABLE};
-    gpio_config(&in_sens);
-
-    // Entradas — Botonera (activo HIGH, pull-down)
-    gpio_config_t in_btn = {
-        .pin_bit_mask = (1ULL << PIN_START) |
-                        (1ULL << PIN_STOP),
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_ENABLE,
-        .intr_type = GPIO_INTR_DISABLE};
-    gpio_config(&in_btn);
-
-    // Estado seguro al arrancar
-    gpio_set_level(PIN_A_PLUS, RELAY_OFF);
-    gpio_set_level(PIN_AB, RELAY_OFF);
-    gpio_set_level(PIN_B_MINUS, RELAY_OFF);
-    gpio_set_level(PIN_V_PLUS, RELAY_OFF);
+    BaseType_t high_task_wakeup = pdFALSE;
+    xSemaphoreGiveFromISR(sample_ready_sem, &high_task_wakeup);
+    return high_task_wakeup == pdTRUE;
 }
 
-/* ============================================================
- *  FUNCIONES AUXILIARES
- * ============================================================ */
-static void apagar_salidas(void)
+/* ---------------------- Inicialización del ADC (oneshot + calibración) ----*/
+static void adc_init(void)
 {
-    gpio_set_level(PIN_A_PLUS, RELAY_OFF);
-    gpio_set_level(PIN_AB, RELAY_OFF);
-    gpio_set_level(PIN_B_MINUS, RELAY_OFF);
-    gpio_set_level(PIN_V_PLUS, RELAY_OFF);
-}
+    adc_oneshot_unit_init_cfg_t init_config = {
+        .unit_id = ADC_UNIT_USED,
+        .ulp_mode = ADC_ULP_MODE_DISABLE,
+    };
+    ESP_ERROR_CHECK(adc_oneshot_new_unit(&init_config, &adc_handle));
 
-// Solo para B biestable: apaga bobina contraria, pausa, pulso
-static void pulso_seguro(gpio_num_t pin_off, gpio_num_t pin_on)
-{
-    gpio_set_level(pin_off, RELAY_OFF);
-    vTaskDelay(pdMS_TO_TICKS(PAUSA_ENTRE_BOBINAS));
-    gpio_set_level(pin_on, RELAY_ON);
-    vTaskDelay(pdMS_TO_TICKS(PULSO_VALVULA_MS));
-    gpio_set_level(pin_on, RELAY_OFF);
-}
+    adc_oneshot_chan_cfg_t chan_config = {
+        .bitwidth = ADC_BITWIDTH_USED,
+        .atten = ADC_ATTEN_USED,
+    };
+    ESP_ERROR_CHECK(adc_oneshot_config_channel(adc_handle, ADC_CHANNEL_USED, &chan_config));
 
-static bool leer_boton(gpio_num_t pin)
-{
-    if (gpio_get_level(pin) == 1)
-    {
-        vTaskDelay(pdMS_TO_TICKS(DEBOUNCE_MS));
-        return gpio_get_level(pin) == 1;
-    }
-    return false;
-}
-
-static bool leer_sensor(gpio_num_t pin)
-{
-    if (gpio_get_level(pin) == 1)
-    {
-        vTaskDelay(pdMS_TO_TICKS(DEBOUNCE_MS));
-        return gpio_get_level(pin) == 1;
-    }
-    return false;
-}
-
-// Espera que un sensor suba a HIGH
-static bool esperar_sensor(gpio_num_t pin, uint32_t timeout_ms)
-{
-    uint32_t t_inicio = xTaskGetTickCount();
-    while (!leer_sensor(pin))
-    {
-        if (leer_boton(PIN_STOP))
-        {
-            stop_solicitado = true;
-            return false;
-        }
-        if ((xTaskGetTickCount() - t_inicio) > pdMS_TO_TICKS(timeout_ms))
-        {
-            ESP_LOGE(TAG, "TIMEOUT esperando HIGH en sensor GPIO %d", pin);
-            return false;
-        }
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
-    return true;
-}
-
-// Espera que un sensor baje a LOW
-static bool esperar_sensor_bajo(gpio_num_t pin, uint32_t timeout_ms)
-{
-    uint32_t t_inicio = xTaskGetTickCount();
-    while (gpio_get_level(pin) != 0)
-    {
-        if (leer_boton(PIN_STOP))
-        {
-            stop_solicitado = true;
-            return false;
-        }
-        if ((xTaskGetTickCount() - t_inicio) > pdMS_TO_TICKS(timeout_ms))
-        {
-            ESP_LOGE(TAG, "TIMEOUT esperando LOW en sensor GPIO %d", pin);
-            return false;
-        }
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
-    return true;
-}
-
-// Espera que DOS sensores estén activos simultáneamente
-static bool esperar_dos_sensores(uint32_t timeout_ms)
-{
-    uint32_t t_inicio = xTaskGetTickCount();
-
-    while (1)
-    {
-        bool a0 = gpio_get_level(PIN_A0);
-        bool b1 = gpio_get_level(PIN_B1);
-
-        if (a0 && b1)
-        {
-            ESP_LOGI(TAG, "A0 y B1 activos");
-            return true;
-        }
-
-        if (leer_boton(PIN_STOP))
-        {
-            stop_solicitado = true;
-            return false;
-        }
-
-        if ((xTaskGetTickCount() - t_inicio) > pdMS_TO_TICKS(timeout_ms))
-        {
-            ESP_LOGE(TAG, "TIMEOUT esperando A0 y B1");
-            return false;
-        }
-
-        vTaskDelay(pdMS_TO_TICKS(5));
+    adc_cali_line_fitting_config_t cali_config = {
+        .unit_id = ADC_UNIT_USED,
+        .atten = ADC_ATTEN_USED,
+        .bitwidth = ADC_BITWIDTH_USED,
+    };
+    esp_err_t ret = adc_cali_create_scheme_line_fitting(&cali_config, &adc_cali_handle);
+    if (ret == ESP_OK) {
+        adc_calibrated = true;
+        ESP_LOGI(TAG, "Calibracion del ADC creada correctamente");
+    } else {
+        ESP_LOGW(TAG, "No se pudo calibrar el ADC (err=0x%x)", ret);
     }
 }
 
-/* ============================================================
- *  TAREA PRINCIPAL — MÁQUINA DE ESTADOS
- * ============================================================ */
-static void tarea_secuencia(void *pvParameters)
+/* ---------------------- Inicialización del DAC (reconstrucción método 1) --*/
+static void dac_output_init(void)
 {
-    estado_t estado = ESTADO_ESPERA_START;
-    stop_solicitado = false;
+    dac_oneshot_config_t dac_config = {
+        .chan_id = DAC_CHANNEL_USED,
+    };
+    ESP_ERROR_CHECK(dac_oneshot_new_channel(&dac_config, &dac_handle));
+    ESP_LOGI(TAG, "DAC inicializado en GPIO25 (8 bits)");
+}
 
-    ESP_LOGI(TAG, "Sistema listo. Esperando START...");
+/* ---------------------- Inicialización del PWM (reconstrucción método 2) --*/
+static void pwm_output_init(void)
+{
+    ledc_timer_config_t ledc_timer = {
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .duty_resolution = PWM_DUTY_RESOLUTION,
+        .timer_num = LEDC_TIMER_0,
+        .freq_hz = PWM_FREQ_HZ,
+        .clk_cfg = LEDC_AUTO_CLK,
+    };
+    ESP_ERROR_CHECK(ledc_timer_config(&ledc_timer));
 
-    while (1)
-    {
+    ledc_channel_config_t ledc_channel = {
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel = LEDC_CHANNEL_0,
+        .timer_sel = LEDC_TIMER_0,
+        .intr_type = LEDC_INTR_DISABLE,
+        .gpio_num = PWM_OUTPUT_GPIO,
+        .duty = 0,
+        .hpoint = 0,
+    };
+    ESP_ERROR_CHECK(ledc_channel_config(&ledc_channel));
 
-        if (leer_boton(PIN_STOP) && estado != ESTADO_ESPERA_START)
-            stop_solicitado = true;
+    ESP_LOGI(TAG, "PWM inicializado en GPIO%d a %d Hz", PWM_OUTPUT_GPIO, PWM_FREQ_HZ);
+}
 
-        if (stop_solicitado && estado != ESTADO_ESPERA_START)
-        {
-            ESP_LOGW(TAG, "STOP activado. Deteniendo secuencia.");
-            apagar_salidas();
-            estado = ESTADO_ESPERA_START;
-            stop_solicitado = false;
-            ESP_LOGI(TAG, "Sistema detenido. Presione START para reiniciar.");
+
+static uint32_t adc_raw_to_pwm_duty(int raw_value)
+{
+    const uint32_t max_duty_ticks = (1 << 10) - 1; // 10 bits -> 1023
+
+    float duty_percent = PWM_DUTY_MIN_PERCENT +
+        ((float)raw_value / 4095.0f) * (PWM_DUTY_MAX_PERCENT - PWM_DUTY_MIN_PERCENT);
+
+    return (uint32_t)((duty_percent / 100.0f) * max_duty_ticks);
+}
+
+/* ---------------------- Inicialización del gptimer (500 Hz / 2 ms) --------*/
+static void sampling_timer_init(void)
+{
+    gptimer_handle_t gptimer = NULL;
+
+    gptimer_config_t timer_config = {
+        .clk_src = GPTIMER_CLK_SRC_DEFAULT,
+        .direction = GPTIMER_COUNT_UP,
+        .resolution_hz = TIMER_RESOLUTION_HZ,
+    };
+    ESP_ERROR_CHECK(gptimer_new_timer(&timer_config, &gptimer));
+
+    gptimer_event_callbacks_t callbacks = {
+        .on_alarm = timer_alarm_isr_callback,
+    };
+    ESP_ERROR_CHECK(gptimer_register_event_callbacks(gptimer, &callbacks, NULL));
+    ESP_ERROR_CHECK(gptimer_enable(gptimer));
+
+    gptimer_alarm_config_t alarm_config = {
+        .alarm_count = SAMPLE_PERIOD_US,
+        .reload_count = 0,
+        .flags.auto_reload_on_alarm = true,
+    };
+    ESP_ERROR_CHECK(gptimer_set_alarm_action(gptimer, &alarm_config));
+    ESP_ERROR_CHECK(gptimer_start(gptimer));
+
+    ESP_LOGI(TAG, "Timer iniciado: %d us (%.1f Hz)", SAMPLE_PERIOD_US, 1000000.0 / SAMPLE_PERIOD_US);
+}
+
+static void reconstruction_task(void *arg)
+{
+    int raw_value = 0;
+
+    while (1) {
+        if (xSemaphoreTake(sample_ready_sem, portMAX_DELAY) == pdTRUE) {
+
+            esp_err_t ret = adc_oneshot_read(adc_handle, ADC_CHANNEL_USED, &raw_value);
+            if (ret != ESP_OK) {
+                ESP_LOGE(TAG, "Error leyendo ADC: 0x%x", ret);
+                continue;
+            }
+
+            // --- Reconstrucción método 1: DAC ---
+            // 12 bits (0-4095) -> 8 bits (0-255) del DAC
+            uint8_t dac_value = (uint8_t)(raw_value >> 4);
+            dac_oneshot_output_voltage(dac_handle, dac_value);
+
+            // --- Reconstrucción método 2: PWM + filtro pasa-bajos ---
+            uint32_t pwm_duty = adc_raw_to_pwm_duty(raw_value);
+            ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, pwm_duty);
+            ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
         }
-
-        switch (estado)
-        {
-
-        case ESTADO_ESPERA_START:
-            apagar_salidas();
-            if (leer_boton(PIN_START))
-            {
-                ESP_LOGI(TAG, "START presionado. Iniciando secuencia...");
-                vTaskDelay(pdMS_TO_TICKS(200));
-                estado = ESTADO_A_PLUS;
-            }
-            break;
-
-        // ── PASO 1: A+ ───────────────────────────────────────────────
-        // 3/2 monoestable: energizar relé → vástago avanza
-        case ESTADO_A_PLUS:
-            ESP_LOGI(TAG, "[1] A+ — Energizando PIN_A_PLUS");
-            gpio_set_level(PIN_A_PLUS, RELAY_ON);
-            estado = ESTADO_ESPERA_A1;
-            break;
-
-        case ESTADO_ESPERA_A1:
-            if (!esperar_sensor(PIN_A1, TIMEOUT_SENSOR_MS))
-            {
-                estado = stop_solicitado ? ESTADO_ESPERA_START : ESTADO_ERROR;
-            }
-            else
-            {
-                ESP_LOGI(TAG, "[1] A extendido");
-                estado = ESTADO_AB;
-            }
-            break;
-
-        // ── PASO 2: A− // B+ ─────────────────────────────────────────
-        // A−: cortar relé → muelle retrae (3/2 monoestable)
-        // B+: pulso biestable
-        case ESTADO_AB:
-            ESP_LOGI(TAG, "[2] A- (cortar relé) + B+ (pulso biestable)");
-            gpio_set_level(PIN_A_PLUS, RELAY_OFF);
-            pulso_seguro(PIN_B_MINUS, PIN_AB);
-            estado = ESTADO_ESPERA_AB;
-            break;
-
-        case ESTADO_ESPERA_AB:
-            ESP_LOGI(TAG, "[2] Esperando A0 y B1 activos...");
-
-            if (!esperar_dos_sensores(TIMEOUT_SENSOR_MS))
-            {
-                estado = stop_solicitado ? ESTADO_ESPERA_START : ESTADO_ERROR;
-            }
-            else
-            {
-                ESP_LOGI(TAG, "[2] A retraido y B extendido — pasando a V+");
-                estado = ESTADO_V_PLUS;
-            }
-            break;
-
-        // ── PASO 3: V+ ───────────────────────────────────────────────
-        // 3/2 monoestable: energizar relé → ventosa activa
-        case ESTADO_V_PLUS:
-            ESP_LOGI(TAG, "[3] V+ — Energizando PIN_V_PLUS");
-            gpio_set_level(PIN_V_PLUS, RELAY_ON);
-            estado = ESTADO_ESPERA_V1;
-            break;
-
-        case ESTADO_ESPERA_V1:
-            if (!esperar_sensor(PIN_V1, TIMEOUT_SENSOR_MS))
-            {
-                estado = stop_solicitado ? ESTADO_ESPERA_START : ESTADO_ERROR;
-            }
-            else
-            {
-                ESP_LOGI(TAG, "[3] Ventosa activa");
-                estado = ESTADO_TIMER_T1;
-            }
-            break;
-
-        // ── PASO 4: Temporizador T1 ───────────────────────────────────
-        case ESTADO_TIMER_T1:
-            ESP_LOGI(TAG, "[4] T1 = %d ms", TIEMPO_T1_MS);
-            vTaskDelay(pdMS_TO_TICKS(TIEMPO_T1_MS));
-            if (leer_boton(PIN_STOP))
-            {
-                stop_solicitado = true;
-                estado = ESTADO_ESPERA_START;
-            }
-            else
-            {
-                ESP_LOGI(TAG, "[4] T1 completado");
-                estado = ESTADO_B_MINUS;
-            }
-            break;
-
-        // ── PASO 5: B− ───────────────────────────────────────────────
-        // Pulso biestable
-        case ESTADO_B_MINUS:
-            ESP_LOGI(TAG, "[5] B- — Pulso biestable");
-            pulso_seguro(PIN_AB, PIN_B_MINUS);
-            estado = ESTADO_ESPERA_B0;
-            break;
-
-        case ESTADO_ESPERA_B0:
-            if (!esperar_sensor(PIN_B0, TIMEOUT_SENSOR_MS))
-            {
-                estado = stop_solicitado ? ESTADO_ESPERA_START : ESTADO_ERROR;
-            }
-            else
-            {
-                ESP_LOGI(TAG, "[5] B retraido");
-                estado = ESTADO_V_MINUS;
-            }
-            break;
-
-        // ── PASO 6: V− ───────────────────────────────────────────────
-        // 3/2 monoestable: cortar relé → muelle desactiva ventosa
-        // Confirmación: esperar que PIN_V1 baje a LOW
-        case ESTADO_V_MINUS:
-            ESP_LOGI(TAG, "[6] V- — Cortando PIN_V_PLUS");
-            gpio_set_level(PIN_V_PLUS, RELAY_OFF);
-            estado = ESTADO_ESPERA_V0;
-            break;
-
-        case ESTADO_ESPERA_V0:
-            if (!esperar_sensor_bajo(PIN_V1, TIMEOUT_SENSOR_MS))
-            {
-                estado = stop_solicitado ? ESTADO_ESPERA_START : ESTADO_ERROR;
-            }
-            else
-            {
-                ESP_LOGI(TAG, "[6] Ventosa desactivada");
-                estado = ESTADO_FIN_CICLO;
-            }
-            break;
-
-        case ESTADO_FIN_CICLO:
-            ESP_LOGI(TAG, "======================================");
-            ESP_LOGI(TAG, "  CICLO COMPLETADO");
-            ESP_LOGI(TAG, "======================================");
-            estado = ESTADO_ESPERA_START;
-            break;
-
-        case ESTADO_ERROR:
-            apagar_salidas();
-            ESP_LOGE(TAG, "ERROR en secuencia. Revisa sensores FESTO.");
-            ESP_LOGE(TAG, "Presiona START para reintentar.");
-            estado = ESTADO_ESPERA_START;
-            break;
-
-        default:
-            estado = ESTADO_ESPERA_START;
-            break;
-        }
-
-        vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
 
-/* ============================================================
- *  APP MAIN
- * ============================================================ */
 void app_main(void)
 {
-    ESP_LOGI(TAG, "Secuencia Neumatica FESTO v4");
-    ESP_LOGI(TAG, "A(3/2 mono) | B(5/2 biest) | V(3/2 mono, 1 sensor)");
-    ESP_LOGI(TAG, "Seq: A+ | (A- // B+) | V+ | T1 | B- | V-");
+    ESP_LOGI(TAG, "Inicializando sistema de reconstruccion...");
 
-    gpio_init_pines();
+    sample_ready_sem = xSemaphoreCreateBinary();
+    configASSERT(sample_ready_sem != NULL);
 
-    xTaskCreate(tarea_secuencia, "secuencia", 4096, NULL, 5, NULL);
+    adc_init();
+    dac_output_init();
+    pwm_output_init();
+
+    ESP_LOGI(TAG, "Sistema listo. Entrada: GPIO34 (ADC). Salidas: GPIO25 (DAC), "
+                  "GPIO%d (PWM, requiere filtro pasa-bajos externo).", PWM_OUTPUT_GPIO);
+
+    xTaskCreate(reconstruction_task, "reconstruction_task", 4096, NULL, configMAX_PRIORITIES - 2, NULL);
+
+    sampling_timer_init();
 }
