@@ -1,34 +1,3 @@
-/**
- * ============================================================================
- * Práctica: Digitalización de señales análogas periódicas
- * Reconstrucción de la señal: DAC + PWM con filtro pasa-bajos
- * ============================================================================
- *
- * Requisitos que cubre este código:
- *  - Interrupción periódica por timer cada 2 ms (500 Hz), sincronizada con:
- *      a) la captura del ADC (12 bits, GPIO34)
- *      b) la reconstrucción por DAC (GPIO25), de forma concurrente
- *      c) la reconstrucción por PWM (GPIO18) a 5 kHz (>=10x Fs), con el
- *         ciclo útil ajustado entre 1% y 99% según el valor del ADC.
- *         Requiere un filtro pasa-bajos activo externo en GPIO18 para
- *         recuperar la señal análoga a partir del PWM.
- *
- * Librerías modernas usadas (ESP-IDF v5.x):
- *  - driver/gptimer.h       -> Timer de propósito general (hardware)
- *  - esp_adc/adc_oneshot.h  -> ADC moderno (reemplaza a adc1_get_raw)
- *  - esp_adc/adc_cali.h     -> Calibración de fábrica (line fitting, la única
- *                              soportada en el ESP32 original)
- *  - driver/dac_oneshot.h   -> DAC moderno (reemplaza a dac_output_voltage)
- *  - driver/ledc.h          -> Módulo PWM (LEDC) del ESP32
- *
- * Notas de hardware:
- *  - GPIO34 (ADC1_CH6) -> entrada análoga (generador de ondas / potenciómetro)
- *  - GPIO25 (DAC_CHAN_0) -> salida DAC de 8 bits, reconstrucción método 1
- *  - GPIO18 (LEDC PWM) -> salida PWM a 5 kHz, reconstrucción método 2.
- *    Requiere un filtro pasa-bajos activo externo antes del osciloscopio.
- * ============================================================================
- */
-
 #include <stdio.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
